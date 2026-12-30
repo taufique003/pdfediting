@@ -44,23 +44,28 @@ async def word_to_pdf(file: UploadFile = File(...)):
     in_path = os.path.join(tmpdir, Path(file.filename).name)
     out_name = Path(file.filename).stem + ".pdf"
     out_path = os.path.join(tmpdir, out_name)
+    lo_profile = os.path.join(tmpdir, "lo_profile")
 
     try:
         with open(in_path, "wb") as f:
             shutil.copyfileobj(file.file, f)
 
-        # LibreOffice Headless conversion (exact fonts + tables + colors + logos)
+        # Lambda requires HOME and UserInstallation inside writable /tmp
+        env = os.environ.copy()
+        env["HOME"] = tmpdir
+
         cmd = [
             "soffice",
             "--headless",
             "--norestore",
+            f"-env:UserInstallation=file://{lo_profile}",
             "--convert-to",
             "pdf",
             "--outdir",
             tmpdir,
             in_path,
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
         if result.returncode != 0 or not os.path.exists(out_path):
             raise HTTPException(status_code=500, detail=f"Conversion failed: {result.stderr}")
 
@@ -92,7 +97,6 @@ async def pdf_to_word(file: UploadFile = File(...)):
         with open(in_path, "wb") as f:
             shutil.copyfileobj(file.file, f)
 
-        # pdf2docx preserves paragraphs, tables, borders, and images
         cv = Converter(in_path)
         cv.convert(out_path, start=0, end=None)
         cv.close()
@@ -111,12 +115,64 @@ async def pdf_to_word(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/api/ocr-pdf")
+async def ocr_pdf(
+    file: UploadFile = File(...),
+    lang: str = Form("eng+ara"),  # "eng", "ara", or "eng+ara"
+):
+    """Run Tesseract OCR via OCRmyPDF to turn a scanned PDF into a searchable, selectable PDF."""
+    if not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Please upload a .pdf file.")
+
+    allowed_langs = {"eng", "ara", "eng+ara", "ara+eng"}
+    selected_lang = lang if lang in allowed_langs else "eng+ara"
+
+    tmpdir = tempfile.mkdtemp()
+    in_path = os.path.join(tmpdir, Path(file.filename).name)
+    out_name = Path(file.filename).stem + "-ocr.pdf"
+    out_path = os.path.join(tmpdir, out_name)
+
+    try:
+        with open(in_path, "wb") as f:
+            shutil.copyfileobj(file.file, f)
+
+        env = os.environ.copy()
+        env["HOME"] = tmpdir
+        env["TMPDIR"] = tmpdir
+
+        cmd = [
+            "ocrmypdf",
+            "--skip-text",       # Don't re-OCR pages that already have selectable text
+            "--deskew",          # Straighten slightly tilted scans
+            "--output-type", "pdf",
+            "-l", selected_lang,
+            in_path,
+            out_path,
+        ]
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
+        if result.returncode != 0 or not os.path.exists(out_path):
+            raise HTTPException(status_code=500, detail=f"OCR failed: {result.stderr}")
+
+        return FileResponse(
+            out_path,
+            media_type="application/pdf",
+            filename=out_name,
+            background=BackgroundTask(cleanup, tmpdir),
+        )
+    except HTTPException:
+        cleanup(tmpdir)
+        raise
+    except Exception as e:
+        cleanup(tmpdir)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/edit-text")
 async def edit_pdf_text(
     file: UploadFile = File(...),
     find_text: str = Form(...),
     replace_text: str = Form(...),
-    page_num: Optional[int] = Form(None),  # 1-indexed; empty = all pages
+    page_num: Optional[int] = Form(None),
 ):
     """Find and replace existing text cleanly using PyMuPDF redaction + re-insertion."""
     if not file.filename.lower().endswith(".pdf"):
@@ -141,7 +197,6 @@ async def edit_pdf_text(
             page = doc[idx]
             hits = page.search_for(find_text)
             for rect in hits:
-                # White out the original text cleanly in the PDF stream
                 page.add_redact_annot(rect, fill=(1, 1, 1))
                 replaced += 1
             if hits:
