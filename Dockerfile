@@ -1,6 +1,6 @@
 FROM public.ecr.aws/lambda/python:3.12
 
-# Install LibreOffice + core/metric-compatible fonts + Noto (Arabic & international)
+# Install LibreOffice + metric-compatible & international/Arabic fonts + Tesseract OCR (eng + ara)
 RUN dnf install -y \
     libreoffice \
     libreoffice-writer \
@@ -11,10 +11,15 @@ RUN dnf install -y \
     google-crosextra-caladea-fonts \
     google-noto-sans-fonts \
     google-noto-sans-arabic-fonts \
+    ghostscript \
+    qpdf \
+    tesseract \
+    tesseract-langpack-eng \
+    tesseract-langpack-ara \
     && dnf clean all
 
-# Copy any extra custom fonts you add (optional)
-COPY fonts/ /usr/share/fonts/custom/
+# Refresh font cache (if you later add a fonts/ folder to GitHub, uncomment the line below)
+# COPY fonts/ /usr/share/fonts/custom/
 RUN fc-cache -fv
 
 COPY requirements.txt .
